@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 extension Notification.Name {
@@ -8,6 +9,8 @@ extension Notification.Name {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let port: Int
     let launchOnStart: Bool
+    private let instanceLock: SingleInstanceLock?
+    private let runtimeStore: RuntimeStateStore
 
     private static let suppressEmptyPrefKey = "suppressEmptyContextMenu"
     private static let statusItemAutosaveName = "AntigravityFileMenuStatusItem"
@@ -16,14 +19,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var statusMenuItem: NSMenuItem?
     private var suppressEmptyMenuItem: NSMenuItem?
+    private var loginItemMenuItem: NSMenuItem?
+    private var signalSources: [DispatchSourceSignal] = []
     private var bridge: CDPBridge!
     private var currentStatus: BridgeStatus
     private var promptedRestartThisSession = false
     private var suppressEmptyContextMenu: Bool
+    private var isTerminating = false
 
-    init(port: Int, launchOnStart: Bool) {
+    init(
+        port: Int,
+        launchOnStart: Bool,
+        instanceLock: SingleInstanceLock? = nil,
+        runtimeStore: RuntimeStateStore = RuntimeStateStore()
+    ) {
         self.port = port
         self.launchOnStart = launchOnStart
+        self.instanceLock = instanceLock
+        self.runtimeStore = runtimeStore
         if UserDefaults.standard.object(forKey: Self.suppressEmptyPrefKey) == nil {
             self.suppressEmptyContextMenu = true
         } else {
@@ -39,7 +52,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        setupSignalHandlers()
         setupStatusBar()
+        runtimeStore.write(status: currentStatus)
 
         DistributedNotificationCenter.default().addObserver(
             self,
@@ -50,17 +65,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         bridge = CDPBridge(port: port, suppressEmptyMenu: suppressEmptyContextMenu)
         bridge.onStatusChange = { [weak self] status in
-            guard let self else { return }
+            guard let self, !self.isTerminating else { return }
             self.currentStatus = status
             if status.cdpReachable {
                 self.promptedRestartThisSession = false
             }
+            self.runtimeStore.writeAsync(status: status)
             self.updateStatusBarUI()
         }
         bridge.start()
 
-        if launchOnStart {
+        let launchedAsLoginItem = LoginItemManager.wasLaunchedAsLoginItem()
+        if launchOnStart && !launchedAsLoginItem {
             ensureAntigravityReady(allowPromptRestart: true)
+        } else if launchedAsLoginItem {
+            AppLogger.log("Started quietly as Login Item; waiting in menu bar")
         }
     }
 
@@ -71,12 +90,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        isTerminating = true
+        bridge?.onStatusChange = nil
+        tearDownSignalHandlers()
         DistributedNotificationCenter.default().removeObserver(self)
         bridge?.stop()
+        runtimeStore.removeIfOwned()
+        instanceLock?.release()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         updateStatusBarUI()
+        updateLoginItemMenuUI()
+    }
+
+    private func setupSignalHandlers() {
+        guard signalSources.isEmpty else { return }
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler {
+                AppLogger.log("Received POSIX signal \(sig), initiating graceful shutdown")
+                NSApp.terminate(nil)
+            }
+            source.resume()
+            signalSources.append(source)
+        }
+    }
+
+    private func tearDownSignalHandlers() {
+        for source in signalSources {
+            source.cancel()
+        }
+        signalSources.removeAll()
     }
 
     private func setupStatusBar() {
@@ -120,6 +166,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(suppressItem)
         self.suppressEmptyMenuItem = suppressItem
 
+        let loginItem = NSMenuItem(
+            title: "登录时自动启动",
+            action: #selector(handleToggleLoginItem),
+            keyEquivalent: ""
+        )
+        loginItem.target = self
+        menu.addItem(loginItem)
+        self.loginItemMenuItem = loginItem
+
         menu.addItem(.separator())
 
         let reinjectItem = NSMenuItem(title: "重新注入当前窗口", action: #selector(handleReinject), keyEquivalent: "")
@@ -139,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         self.statusItem = item
         updateStatusBarUI()
+        updateLoginItemMenuUI()
     }
 
     private func updateStatusBarUI() {
@@ -175,6 +231,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             AntigravityLauncher.launchWithDebugPort(port) { error in
                 if let error {
                     self.showErrorAlert(title: "启动 Antigravity 失败", message: error.localizedDescription)
+                } else {
+                    self.bridge.triggerImmediatePoll()
                 }
             }
             return
@@ -211,8 +269,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             AntigravityLauncher.restartWithDebugPort(port) { error in
                 if let error {
                     self.showErrorAlert(title: "重启 Antigravity 失败", message: error.localizedDescription)
+                } else {
+                    self.bridge.triggerImmediatePoll()
                 }
             }
+        }
+    }
+
+    private func updateLoginItemMenuUI() {
+        guard let item = loginItemMenuItem else { return }
+        switch LoginItemManager.currentState {
+        case .enabled:
+            item.title = "登录时自动启动"
+            item.state = .on
+            item.isEnabled = true
+        case .requiresApproval:
+            item.title = "登录时自动启动（需在系统设置中批准）"
+            item.state = .mixed
+            item.isEnabled = true
+        case .disabled:
+            item.title = "登录时自动启动"
+            item.state = .off
+            item.isEnabled = true
+        case .unavailable:
+            item.title = "登录时自动启动"
+            item.state = .off
+            item.isEnabled = false
+        }
+    }
+
+    private func showLoginItemApprovalAlert() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "需要在系统设置中允许登录项"
+        alert.informativeText = "已在 macOS 注册“Antigravity File Menu”登录项，但需要你在「系统设置 → 通用 → 登录项与扩展」中批准后才会生效。"
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "稍后")
+        if alert.runModal() == .alertFirstButtonReturn {
+            LoginItemManager.openSystemSettingsLoginItems()
         }
     }
 
@@ -242,6 +337,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         AntigravityLauncher.restartWithDebugPort(port) { error in
             if let error {
                 self.showErrorAlert(title: "重启 Antigravity 失败", message: error.localizedDescription)
+            } else {
+                self.bridge.triggerImmediatePoll()
             }
         }
     }
@@ -251,6 +348,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(suppressEmptyContextMenu, forKey: Self.suppressEmptyPrefKey)
         suppressEmptyMenuItem?.state = suppressEmptyContextMenu ? .on : .off
         bridge.setSuppressEmptyMenu(suppressEmptyContextMenu)
+    }
+
+    @objc private func handleToggleLoginItem() {
+        let state = LoginItemManager.currentState
+        if state == .requiresApproval {
+            LoginItemManager.openSystemSettingsLoginItems()
+            return
+        }
+        let targetEnabled = (state != .enabled)
+        do {
+            try LoginItemManager.setEnabled(targetEnabled)
+            updateLoginItemMenuUI()
+            if targetEnabled && LoginItemManager.currentState == .requiresApproval {
+                showLoginItemApprovalAlert()
+            }
+        } catch {
+            AppLogger.log("Failed to toggle login item (target=\(targetEnabled)): \(error.localizedDescription)")
+            updateLoginItemMenuUI()
+            showErrorAlert(title: "更新登录自启设置失败", message: error.localizedDescription)
+        }
     }
 
     @objc private func handleReinject() {

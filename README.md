@@ -23,6 +23,7 @@ A lightweight, zero-patch macOS companion app that adds a native context menu fo
 - **Zero Modification to `Antigravity.app`**: Preserves official code signing, macOS TCC/Keychain permissions, and automatic updates.
 - **Non-Intrusive Yielding**: Automatically yields to native Antigravity menus, web links, text selections, sidebars, terminals, dialogs, and future built-in file menus.
 - **Empty-Area Noise Suppression (Optional)**: Toggleable menu bar option to suppress disabled `Copy`-only context menus when right-clicking blank areas.
+- **Low-Overhead Companion & Login Item**: Event-driven `NSWorkspace` monitoring with adaptive polling (pauses when Antigravity is not running), native macOS Login Item toggle (`SMAppService.mainApp`, quiet menu bar startup), and graceful `SIGTERM`/`SIGINT` teardown.
 - **Pure Swift, Zero Runtime Dependencies**: Compiles into a standalone `.app` bundle with no Node.js or Python runtime required.
 
 For detailed architecture and design notes, see [docs/PLAN_A_DESIGN.md](docs/PLAN_A_DESIGN.md).
@@ -90,6 +91,7 @@ When `CODESIGN_IDENTITY` is not set, ad-hoc signing (`-`) is used by default.
 ## Logs & Uninstall
 
 - **Logs**: `~/Library/Logs/AntigravityFileMenu/app.log`
+- **Runtime State**: `~/Library/Application Support/AntigravityFileMenu/runtime.json` (`0600`, cleaned up on exit)
 - **Quit**: Click the menu bar icon → **Quit AntigravityFileMenu**
 - **Uninstall**: Delete `~/Applications/AntigravityFileMenu.app`. No files inside official `Antigravity.app` are modified.
 

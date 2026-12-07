@@ -57,9 +57,10 @@ Antigravity Desktop App（Electron 壳 + 内嵌 `language_server` 前端）在�
 | `Sources/PathResolver.swift` | `file://` URI 解析（剥离 `#Lx-Ly` 与 query、UTF-8 百分号解码）、文件/目录探测、LaunchServices 枚举“打开方式”列表、构建菜单模板 JSON |
 | `Sources/FileActions.swift` | 执行原生 macOS 动作：打开文件、在 Finder 中打开/显示、指定应用打开、另存为（`NSSavePanel`）、复制路径、复制文件内容（文本/图片） |
 | `Sources/InjectedScript.swift` | 幂等 DOM 注入脚本（版本号防重装、捕获 `contextmenu`、`__agyFileMenuBridge` 双向请求/回调） |
-| `Sources/CDPBridge.swift` | 纯 Swift CDP 客户端（`URLSessionWebSocketTask`），多窗口发现、自动重连、重载重注、状态回调 |
+| `Sources/CDPBridge.swift` | 纯 Swift CDP 客户端（`URLSessionWebSocketTask`），`NSWorkspace` 事件驱动与自适应轮询、多窗口发现、自动重连、重载重注、状态回调 |
 | `Sources/AntigravityLauncher.swift` | 使用 `--remote-debugging-port=<port>` 启动官方 `Antigravity.app`，检测运行态与无调试端口场景的优雅重启 |
-| `Sources/AppDelegate.swift` | 菜单栏状态图标与菜单（连接状态、启动/聚焦、以调试模式重启、重新注入、查看日志、退出）及重开事件处理 |
+| `Sources/RuntimeState.swift` | POSIX `flock` 单实例锁、`0o600` 原子 `runtime.json` 状态文件读写与 PID 归属清理、macOS 13+ `SMAppService.mainApp` 登录自启封装 |
+| `Sources/AppDelegate.swift` | 菜单栏状态图标与菜单（连接状态、启动/聚焦、以调试模式重启、屏蔽空白区菜单、登录自启、重新注入、查看日志、退出）、POSIX 信号优雅退出及重开事件处理 |
 | `Sources/MenuBarIcon.swift` | 矢量绘制菜单栏模板图标（已连接、等待中、需重启警示态） |
 | `Sources/AppLogger.swift` | 滚动文件日志（`~/Library/Logs/AntigravityFileMenu/app.log`，单文件上限 1 MB） |
 | `Sources/main.swift` | 启动参数解析（`--port`、`--no-launch`、`--self-test`）、单实例防重、启动 `NSApplication` |
@@ -80,7 +81,7 @@ Antigravity Desktop App（Electron 壳 + 内嵌 `language_server` 前端）在�
    - 同时通过检测目标文件胶囊自身及其内联包裹元素（`span`/`bdi`）上的 React 属性（`__reactProps$*` 中是否存在 `onContextMenu` / `onContextMenuCapture`）实现精准让位：**一旦 Antigravity 未来版本为本地文件胶囊自身挂载了原生右键菜单，本脚本自动放行、不覆盖官方菜单**。
 2. **连接活性门控与退出清理（防止桥接异常时吞掉右键）**
    - 注入脚本维护活性标志 `window.__agyFileMenuBridgeAlive` 与心跳时间戳 `window.__agyFileMenuBridgeHeartbeat`；
-   - `CDPBridge` 每次轮询/保活（2 秒周期）向已附加会话刷新心跳；当 `AntigravityFileMenu` 退出或断开连接时，主动发送失活脚本将 `window.__agyFileMenuBridgeAlive = false` 并移除监听器；
+   - `CDPBridge` 在已连接状态下每 5 秒向已附加会话刷新心跳；当 `AntigravityFileMenu` 退出（含 `SIGTERM`/`SIGINT` 信号终止）或断开连接时，主动发送失活脚本将 `window.__agyFileMenuBridgeAlive = false` 并移除监听器；
    - `onContextMenu` 仅在 `BridgeAlive === true` 且距上次心跳 `< 15 秒` 时才允许拦截；若 `queryMenu` 请求超时（800ms）或失败，则立即将活性标记置为 `false`，避免后续右键继续被无效拦截。
 3. **作用域收窄（限定会话区，避开非会话交互区域）**
    - 从 `event.target`（兼容文本节点取 `parentElement`）向上查找 `closest('[data-uri^="file://" i], a[href^="file://" i]')`；
@@ -118,12 +119,14 @@ Antigravity Desktop App（Electron 壳 + 内嵌 `language_server` 前端）在�
 1. **Squirrel 自动更新后重启**：
    - 自动更新替换 `/Applications/Antigravity.app` 后，新拉起的进程不会自动带 `--remote-debugging-port=9229`。
    - `AntigravityFileMenu` 检测到“Antigravity 在运行但端口 9229 不可达”时，菜单栏图标切换为警示态，并在用户点击启动器或菜单时提供一键 **“以调试模式重启 Antigravity”**；重启流程最多等待 6 秒确认旧进程退出，超时则中止并弹窗提示，避免并发拉起异常。
-2. **多窗口、线程安全与页面热重载**：
-   - 后台每 2 秒轮询 `/json/list`，自动附加新开窗口并清理已关闭窗口会话；
+2. **事件驱动轮询、多窗口、线程安全与页面热重载**：
+   - 通过 `NSWorkspace` 监听 Antigravity 启动/退出及系统休眠唤醒：Antigravity 未运行时暂停轮询（零空转唤醒）；运行但未开调试端口时前 3 次每 2 秒探测，随后退避至 10 秒；已连通时以 5 秒周期维护心跳并自动附加新开窗口、清理已关闭窗口会话；
    - `queryMenu` 中的 `NSWorkspace` / LaunchServices 查询统一调度到主线程执行，确保 AppKit / LaunchServices 调用线程安全；
    - 同时注册 `Page.addScriptToEvaluateOnNewDocument` 与即时 `Runtime.evaluate`，页面刷新或重启后自动重新挂载。
-3. **单实例、菜单栏位置记忆与辅助功能**：
-   - 二次点击 `AntigravityFileMenu.app` 时不会拉起重复后台进程，直接聚焦 Antigravity（若未运行则以调试端口启动）；
+3. **单实例、登录自启、信号退出与辅助功能**：
+   - 使用 POSIX `flock` 文件锁 + Bundle ID 双重防重，二次点击 `AntigravityFileMenu.app` 时不会拉起重复后台进程，直接聚焦 Antigravity（若未运行则以调试端口启动）；
+   - 通过 `SMAppService.mainApp` 支持菜单栏一键开关「登录时自动启动」，登录自启时静默驻留菜单栏，不主动拉起 Antigravity 或弹窗打扰；
+   - 捕获 `SIGTERM`/`SIGINT` 转发至 `NSApp.terminate(nil)`，确保外部终止也能干净 teardown 注入脚本并按 PID 归属清理 `~/Library/Application Support/AntigravityFileMenu/runtime.json`；
    - 状态栏图标配置 `autosaveName` 记住用户拖动后的菜单栏位置，并提供 `accessibilityDescription` 支持 VoiceOver。
 4. **编码与行号处理**：
    - 支持带中文/空格的百分号编码 URI、未转义空格回退解析，以及 `#L10-L20` / `?query` 剥离。

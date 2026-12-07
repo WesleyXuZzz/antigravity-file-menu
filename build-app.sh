@@ -47,6 +47,7 @@ SWIFT_FLAGS=(
   -swift-version 5
   -framework AppKit
   -framework Foundation
+  -framework ServiceManagement
   -framework UniformTypeIdentifiers
 )
 

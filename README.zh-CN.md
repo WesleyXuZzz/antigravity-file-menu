@@ -21,6 +21,7 @@
 - **零侵入官方应用**：不修改 `/Applications/Antigravity.app` 任何文件，完整保留官方签名、macOS TCC/Keychain 权限与自动更新机制。
 - **非侵入式优雅让位**：自动避开网页链接、跨元素文本选区、侧边栏、终端、弹窗菜单及输入框；若官方未来为本地文件胶囊新增原生右键菜单，脚本会自动放行。
 - **空白区无效菜单屏蔽（可开关）**：可在菜单栏一键开关，静默屏蔽空白区仅含灰态 `Copy` 的无效右键菜单。
+- **轻量常驻与登录自启**：基于 `NSWorkspace` 事件驱动与自适应轮询（Antigravity 未运行时暂停轮询），支持 macOS 原生「登录时自动启动」（静默驻留菜单栏）及 `SIGTERM`/`SIGINT` 优雅退出清理。
 - **纯 Swift 零依赖**：直接编译为独立 Mach-O `.app` Bundle，无需 Node.js、Python 或第三方包。
 
 详细架构与设计说明见 [docs/PLAN_A_DESIGN.md](docs/PLAN_A_DESIGN.md)。
@@ -88,6 +89,7 @@ CODESIGN_IDENTITY="Your Signing Identity" ./build-app.sh --install
 ## 日志与停用
 
 - **运行日志**：`~/Library/Logs/AntigravityFileMenu/app.log`
+- **运行时状态**：`~/Library/Application Support/AntigravityFileMenu/runtime.json`（权限 `0600`，退出自动清理）
 - **停用**：点击菜单栏图标 → **退出 AntigravityFileMenu**
 - **卸载**：直接删除 `~/Applications/AntigravityFileMenu.app` 即可，对官方 `Antigravity.app` 无任何残留修改。
 
