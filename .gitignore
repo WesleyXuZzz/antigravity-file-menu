@@ -1,0 +1,27 @@
+# Build outputs
+build/
+.build/
+DerivedData/
+*.app/
+*.dmg
+*.zip
+
+# macOS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Logs & temporary files
+*.log
+*.tmp
+*.swp
+*~
+
+# Xcode / SwiftPM / Editor
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+.vscode/
+.idea/

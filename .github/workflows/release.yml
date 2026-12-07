@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Release App Bundle
+        run: ./build-app.sh --release
+
+      - name: Run Offline Self-Test
+        run: ./build/AntigravityFileMenu.app/Contents/MacOS/AntigravityFileMenu --self-test
+
+      - name: Package ZIP and Checksum
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ARCHIVE="AntigravityFileMenu-${TAG}-macos.zip"
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/AntigravityFileMenu.app \
+            "build/${ARCHIVE}"
+          (cd build && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ARCHIVE="AntigravityFileMenu-${TAG}-macos.zip"
+          gh release create "${TAG}" \
+            "build/${ARCHIVE}" \
+            "build/${ARCHIVE}.sha256" \
+            --title "Antigravity File Menu ${TAG}" \
+            --generate-notes

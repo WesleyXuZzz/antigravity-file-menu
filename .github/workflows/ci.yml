@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Release App Bundle
+        run: ./build-app.sh --release
+
+      - name: Run Offline Self-Test
+        run: ./build/AntigravityFileMenu.app/Contents/MacOS/AntigravityFileMenu --self-test
